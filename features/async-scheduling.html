@@ -18,7 +18,7 @@
     <h1>异步调度</h1>
     <p class="lead">Step 1 采样得到 A。为什么 Step 2 能用它计算，Step 3 的调度才受它影响？</p>
     <p>关键在于<strong>谁在用 A</strong>。NPU 将 A 保存在设备上，直接作为下一步的输入。CPU 先给 A 预留一个位置，提交 Step 2 后再取回 A，检查请求是否还要继续。</p>
-    <nav aria-label="本章目录"><a href="#walk">逐步推演</a><a href="#queue">队列顺序</a><a href="#state">占位符</a><a href="#device">NPU 与 CPU</a><a href="#stop">结果回收与 EOS</a></nav>
+    <nav aria-label="本章目录"><a href="async-scheduling-source.html"><strong>完整 11 节源码详解 →</strong></a><a href="#walk">逐步推演</a><a href="#queue">队列顺序</a><a href="#state">占位符</a><a href="#device">NPU 与 CPU</a><a href="#stop">结果回收与 EOS</a></nav>
   </header>
 
   <section id="walk">
@@ -51,6 +51,7 @@
     </div>
     <noscript>逐步推演需要 JavaScript。下方的状态表也列出了每一步的数字。</noscript>
     <p class="sub">点选提交或回收事件，查看事件结束后的状态。每列表示一轮 EngineCore 调用，NPU 行标出该批次的数据依赖。实际计算和拷贝可以跨列重叠。</p>
+    <aside><a href="async-scheduling-source.html"><strong>阅读完整 11 节源码详解 →</strong></a><br>从队列初始化开始，逐轮追踪 A 的传递。也可以直接看<a href="async-scheduling-source.html#queue">第 3 节的出队顺序</a>或<a href="async-scheduling-source.html#flow">第 10 节的双路径图</a>。</aside>
   </section>
 
   <section id="queue">

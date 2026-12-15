@@ -1,0 +1,33 @@
+#contents{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 24px;background:#fff;border:1px solid var(--line);border-radius:10px;padding:16px 24px;margin:24px 0 0;scroll-margin-top:58px}
+#contents strong{grid-column:1/-1;font-size:16px;margin-bottom:5px}
+#contents a{padding:7px 0;border:0;border-top:1px solid #e5ece5;display:flex;align-items:baseline}
+#contents a:hover{background:#f3f7f2}
+.reading{display:flex;justify-content:space-between;position:sticky;top:0;z-index:3;background:var(--paper);border-bottom:1px solid var(--line);font-size:14px;padding:10px 0}
+.reading a{text-decoration:none;font-weight:600}
+.reading+section{border:0;margin-top:0}
+section,footer{scroll-margin-top:48px}
+section li+li{margin-top:8px}
+ol{padding-left:1.5em}
+h2 i{font-size:16px}
+.queue-line{display:grid;grid-template-columns:repeat(4,1fr);align-items:center;gap:8px;text-align:center;background:white;border:1px solid var(--line);border-radius:9px;padding:14px;margin:16px 0;font-size:14px;color:var(--muted)}
+.queue-line b{background:#e6f3eb;color:var(--green);font:600 18px/2.5 Consolas,monospace;border-radius:6px}
+.queue-line .oldest{background:#fff1df;color:var(--gold)}
+.paths .branches>div{display:grid;grid-template-rows:auto repeat(6,1fr);align-items:center}
+.paths .branches span{font-size:14px}
+.paths .branches span:before{content:"↓";display:block;color:#84988a;margin:5px 0}
+.join{text-align:center;padding:10px 8px 17px;background:#eaf3eb;font-size:15px}
+.join strong{color:var(--gold)}
+@media(max-width:980px){
+  .reading{top:58px}
+  body[data-lab-page] .lab-content main :is(section,#contents){scroll-margin-top:110px}
+}
+@media(max-width:780px){
+  #contents{grid-template-columns:repeat(2,minmax(0,1fr));padding:14px;column-gap:14px}
+  #contents a{font-size:13px}
+  #contents i{margin-right:6px;font-size:12px}
+  .queue-line{padding:9px 6px;font-size:12px;gap:5px}
+  .paths .branches span{font-size:12px}
+  .listing a{font-size:12px;padding:10px 14px}
+}
+@media(max-width:375px){#contents{grid-template-columns:1fr}}
+@media print{.reading{display:none}h2,h3{break-after:avoid}figure,.listing{break-inside:avoid}}
