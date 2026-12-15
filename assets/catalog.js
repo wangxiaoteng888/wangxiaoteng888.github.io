@@ -50,5 +50,12 @@ window.TENSOR_LAB_CATALOG = [
       { id: 'deepseek-v41-kv-cache', title: 'DeepSeek V4.1 Flash', description: '切换存储路径，追踪模型层的 KV 共享、物理页复用与页内元素寻址。', type: '内存布局实验台', path: 'kv-cache/deepseek-v41-kv-cache.html' },
       { id: 'qwen38-six-region', title: 'Qwen3.8老方案六区设计', description: '从 group、block table 和 layer slot 定位六区地址，演示 QSA 与 GDN 对 R2 的复用。', type: '内存布局实验台', path: 'kv-cache/qwen38-six-region.html' }
     ]
+  },
+  {
+    id: 'features', number: '08', title: '特性', subtitle: '推理引擎',
+    description: '沿着 vLLM 与 vLLM-Ascend 的源码，理解调度器和设备如何配合。',
+    pages: [
+      { id: 'async-scheduling', title: '异步调度', description: 'Step 1 采样得到 A，为什么 Step 2 能直接用它，它却到 Step 3 才影响调度？逐步查看队列、占位符和 NPU 输入。', type: '交互源码图解', path: 'features/async-scheduling.html' }
+    ]
   }
 ];

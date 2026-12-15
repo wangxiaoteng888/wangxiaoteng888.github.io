@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>异步调度 · 张量实验室</title>
+  <meta name="description" content="用一个 100 token 的请求逐步推演 vLLM 的异步调度，跟踪 batch_queue、输出占位符与 Ascend NPU 上的真实输入。">
+  <link rel="stylesheet" href="async-scheduling.css">
+  <link rel="stylesheet" href="../assets/navigation.css">
+  <script src="../assets/catalog.js?v=features-20261215" defer></script>
+  <script src="../assets/navigation.js?v=discussion-20261031" defer></script>
+  <script src="async-scheduling.js" defer></script>
+</head>
+<body data-lab-page="async-scheduling">
+<main id="lab-main">
+  <header>
+    <div class="kicker"><a href="../index.html#topic-features">08　特性</a> <span>/</span> vLLM · Ascend V2</div>
+    <h1>异步调度</h1>
+    <p class="lead">Step 1 采样得到 A。为什么 Step 2 能用它计算，Step 3 的调度才受它影响？</p>
+    <p>关键在于<strong>谁在用 A</strong>。NPU 将 A 保存在设备上，直接作为下一步的输入。CPU 先给 A 预留一个位置，提交 Step 2 后再取回 A，检查请求是否还要继续。</p>
+    <nav aria-label="本章目录"><a href="#walk">逐步推演</a><a href="#queue">队列顺序</a><a href="#state">占位符</a><a href="#device">NPU 与 CPU</a><a href="#stop">结果回收与 EOS</a></nav>
+  </header>
+
+  <section id="walk">
+    <div class="section-head"><h2>跟着一条请求走三步</h2><label><input id="eos" type="checkbox"> 假设 A 是 EOS</label></div>
+    <p class="sub">100 个 prompt token 一次完成 Prefill，随后每步生成 1 个 token。PP = 1，异步深度为 2，关闭投机解码和结构化输出。</p>
+    <div class="board">
+      <div class="lanes" aria-label="按 EngineCore 调用顺序排列，每列从上向下读">
+        <div class="axis">轮次 →</div><b>第 1 轮</b><b>第 2 轮</b><b>第 3 轮</b>
+        <div class="axis">CPU 提交</div>
+        <button data-i="0">提交 Step 1</button><button data-i="1">提交 Step 2</button><button data-i="3">提交 Step 3</button>
+        <div class="axis">NPU 计算</div>
+        <div class="device">Prompt → A</div><div class="device">A → B</div><div class="device" id="last-compute">B → C</div>
+        <div class="axis">CPU 回收</div>
+        <div class="empty">队列未满</div><button data-i="2">回收 A</button><button data-i="4">回收 B</button>
+      </div>
+      <div class="readout" aria-live="polite">
+        <div class="controls">
+          <strong id="event"></strong>
+          <div><button id="prev" aria-label="上一步">←</button><button id="next">下一步 →</button></div>
+        </div>
+        <p id="explain"></p>
+        <div class="snapshot">
+          <div><span>队列 · 左新右旧</span><code id="futures"></code></div>
+          <div><span>已确认输出</span><code id="known"></code></div>
+          <div><span>待确认占位</span><code id="pending"></code></div>
+          <div><span>已调度输入数</span><code id="computed"></code></div>
+        </div>
+        <div id="math"></div>
+      </div>
+    </div>
+    <noscript>逐步推演需要 JavaScript。下方的状态表也列出了每一步的数字。</noscript>
+    <p class="sub">点选提交或回收事件，查看事件结束后的状态。每列表示一轮 EngineCore 调用，NPU 行标出该批次的数据依赖。实际计算和拷贝可以跨列重叠。</p>
+  </section>
+
+  <section id="queue">
+    <h2><i>01</i>先提交 Step 2，再回收 Step 1</h2>
+    <p>先分清两种编号。<strong>Step 1</strong> 指第一批模型计算，<strong>第 2 轮</strong> 指第二次调用 <code>step_with_batch_queue()</code>。一次调用可以提交一批新任务，同时回收另一批旧任务。</p>
+    <p>开启异步调度时，<a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/config/vllm.py#L655-L661">并发批次数</a>等于 <code>PP + async_scheduling_depth − 1</code>。代入 PP = 1 和<a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/config/scheduler.py#L280-L287">默认深度 2</a>，得到容量为 2 的双端队列。<a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/engine/core.py#L233-L276">EngineCore 初始化</a>时选择带队列的执行函数。</p>
+    <div class="listing">
+      <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/engine/core.py#L772-L870">core.py · step_with_batch_queue() ↗</a>
+      <pre><code><em># 普通生成路径的简化伪代码，省略异常和延迟采样分支</em>
+if scheduler.should_schedule():
+    plan = scheduler.schedule(...)
+    run = executor.execute_model(plan, non_block=True)
+    grammar = scheduler.get_grammar_bitmask(plan)
+    result = executor.sample_tokens(grammar, non_block=True)
+
+    queue.appendleft((result, plan, run))
+    if len(queue) &lt; capacity and (model_executed or scheduler.should_schedule()):
+        return None, model_executed
+
+<em># 从右边取出最早提交的批次，连同它自己的调度计划</em>
+future, old_plan, old_run = queue.pop()
+output = self._wait_for_output(future)
+return scheduler.update_from_output(old_plan, output), model_executed</code></pre>
+    </div>
+    <p><code>F1</code> 代表 Step 1 的采样结果 Future。队列还保存同一批的 <code>SchedulerOutput</code> 和执行 Future。这样即使不同批次的请求顺序发生变化，回收时也能用原批次的计划来核对结果。</p>
+    <div class="scroll"><table>
+      <thead><tr><th>调用</th><th>提交后队列</th><th>从右侧取出</th><th>返回时队列</th><th>已确认输出</th></tr></thead>
+      <tbody>
+        <tr><td>第 1 轮</td><td>[F1]</td><td>提前返回</td><td>[F1]</td><td>[]</td></tr>
+        <tr class="focus"><td>第 2 轮</td><td>[F2, F1]</td><td>F1 → A</td><td>[F2]</td><td>[A]</td></tr>
+        <tr><td>第 3 轮</td><td>[F3, F2]</td><td>F2 → B</td><td>[F3]</td><td>[A, B]</td></tr>
+      </tbody>
+    </table></div>
+    <aside><strong>看第 2 轮的右端。</strong> 虽然刚刚提交的是 Step 2，<code>pop()</code> 取出的却是 F1。因此这次调用执行的是 <code>update_from_output(plan1, output1)</code>。下一轮 <code>schedule()</code> 会读取已经更新的请求状态。</aside>
+  </section>
+
+  <section id="state">
+    <h2><i>02</i>还不知道 A 的值，怎么调度 Step 2？</h2>
+    <p>Scheduler 先决定这条请求要算几个位置。假设 A 的 token ID 是 888，提交 Step 2 时 CPU 只需知道有一个位置待算。等 NPU 准备输入时，才需要用到具体的 888。</p>
+    <h3>第一次更新发生在 schedule() 内部</h3>
+    <p><a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/core/sched/scheduler.py#L1850">调度即将结束时</a>，<code>_update_after_schedule()</code> 会先推进输入进度。<a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/core/sched/scheduler.py#L1920-L1940">基类 Scheduler</a> 增加两个计数，<a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/core/sched/async_scheduler.py#L18-L51">AsyncScheduler</a> 再为预期输出记账。</p>
+    <pre><code><em># 基类：本批安排了 n 个输入位置</em>
+request.num_computed_tokens += n
+request.num_in_flight_tokens += n
+
+<em># 异步子类：本例中每个可采样的步骤预期输出 1 个 token</em>
+if not request.is_prefill_chunk:
+    request.num_output_placeholders += 1
+    request.num_output_placeholder_steps += 1</code></pre>
+    <p><code>num_computed_tokens</code> 在提交模型之前就会增长，里面包含尚未返回的输入。<code>num_output_placeholders</code> 记录预期输出的数量。两者单位都是 token，但一次 Prefill 可以安排 100 个输入，只预留 1 个输出。中间的 Prefill 分块尚未到采样位置，会跳过输出占位。</p>
+    <h3>下一次调度读取这些计数</h3>
+    <div class="listing">
+      <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/core/sched/scheduler.py#L810-L856">scheduler.py · RUNNING 请求的待计算量 ↗</a>
+      <pre><code>num_new_tokens = (
+    request.num_tokens_with_spec
+    + request.num_output_placeholders
+    - request.num_computed_tokens
+)</code></pre>
+    </div>
+    <p>本例没有草稿 token，<a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/request.py#L337-L347"><code>num_tokens_with_spec</code></a> 等于 prompt 长度加已确认的输出数。下面的数值假设调度预算充足，请求没有达到长度上限。</p>
+    <div class="scroll"><table>
+      <thead><tr><th>事件结束后</th><th>已知总数</th><th>输出占位</th><th>已调度输入</th><th>在途输入</th><th>已确认输出</th></tr></thead>
+      <tbody>
+        <tr><td>初始</td><td>100</td><td>0</td><td>0</td><td>0</td><td>[]</td></tr>
+        <tr><td>提交 Step 1</td><td>100</td><td>1</td><td>100</td><td>100</td><td>[]</td></tr>
+        <tr><td>提交 Step 2</td><td>100</td><td>2</td><td>101</td><td>101</td><td>[]</td></tr>
+        <tr class="focus"><td>回收 Step 1</td><td>101</td><td>1</td><td>101</td><td>1</td><td>[A]</td></tr>
+        <tr><td>提交 Step 3</td><td>101</td><td>2</td><td>102</td><td>2</td><td>[A]</td></tr>
+        <tr><td>回收 Step 2</td><td>102</td><td>1</td><td>102</td><td>1</td><td>[A, B]</td></tr>
+      </tbody>
+    </table></div>
+    <p><strong>调度 Step 2</strong> 时，100 + 1 − 100 = 1。<strong>调度 Step 3</strong> 时，101 + 1 − 101 = 1。两次都有一个待计算位置，前一次等待确认 A，后一次等待确认 B。</p>
+    <aside>回收 A 后，已知总数加 1，输出占位减 1，两者的和保持不变。真正可能改变后续调度的，是 A 的内容，例如它恰好是结束符。</aside>
+  </section>
+
+  <section id="device">
+    <h2><i>03</i>同一个 A，沿两条路径传递</h2>
+    <p>Ascend 的 <a href="https://github.com/vllm-project/vllm-ascend/blob/cef19bad25ffa4d8fe096e832433e8caf3f686e9/vllm_ascend/worker/v2/model_runner.py#L387-L408">NPUModelRunner.sample_tokens()</a> 调用父类实现。沿着 <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/worker/gpu/model_runner.py#L2330-L2425">GPUModelRunner.sample_tokens()</a> 往下看，采样之后先创建 <code>AsyncOutput</code>，再调用 <code>postprocess_sampled()</code>。两处都拿到了同一份设备侧采样结果。</p>
+    <figure>
+      <figcaption>Step 1 采样得到 A <code>sampler_output.sampled_token_ids</code></figcaption>
+      <div class="branches">
+        <div>
+          <h3>设备侧 · 交给 Step 2</h3>
+          <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/worker/gpu/model_runner.py#L1821-L1849">postprocess_sampled()</a>
+          <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/worker/gpu/input_batch.py#L597-L605">写入 last_sampled_tokens</a>
+          <a href="https://github.com/vllm-project/vllm-ascend/blob/cef19bad25ffa4d8fe096e832433e8caf3f686e9/vllm_ascend/worker/v2/model_runner.py#L1149-L1162">Step 2 准备输入</a>
+          <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/worker/gpu/input_batch.py#L448-L460">把 A 写入 input_ids</a>
+          <strong>用 A 算出 B</strong>
+        </div>
+        <div>
+          <h3>CPU 侧 · 影响 Step 3</h3>
+          <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/worker/gpu/async_utils.py#L147-L159">提交异步 D2H 拷贝</a>
+          <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/worker/gpu/async_utils.py#L190-L203">get_output() 等待拷贝完成</a>
+          <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/engine/core.py#L751-L754">取得 ModelRunnerOutput1</a>
+          <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/engine/core.py#L853-L869">更新 Scheduler</a>
+          <strong>根据 A 判断是否继续</strong>
+        </div>
+      </div>
+    </figure>
+    <h3>NPU 如何把 A 放到正确的输入位置？</h3>
+    <p>设备侧通过 <code>idx_mapping</code> 把当前批次的行号映射到请求的状态槽位。即使同一请求在下一批换了行，也能从对应槽位读出它上一次采样的 token。</p>
+    <pre><code><em># 两个 kernel 的等价示意，省略批次维度和边界判断</em>
+<em># Step 1 · post_update 写回当前请求最后一个有效 token</em>
+last_sampled_tokens[req_state_idx] = A
+
+<em># Step 2 · combine_sampled_and_draft_tokens 准备输入</em>
+input_ids[logits_start] = last_sampled_tokens[req_state_idx]</code></pre>
+    <p>所以即使 CPU 端的 <code>request.output_token_ids</code> 还是空列表，Step 2 在设备上仍能读到真实的 A。到 Step 3，相同的代码会读到 B。</p>
+    <h3>CPU 在哪一步等待？</h3>
+    <pre><code><em># AsyncOutput.__init__ · 把拷贝排到输出流上</em>
+with stream(copy_stream, main_stream):
+    copy_stream.wait_stream(main_stream)
+    self.sampled_token_ids = async_copy_to_np(sampler_output.sampled_token_ids)
+    self.copy_event.record(copy_stream)
+
+<em># AsyncOutput.get_output · CPU 读取前等拷贝完成</em>
+self.copy_event.synchronize()
+sampled_token_ids = self.sampled_token_ids.tolist()
+<em># 按每个请求的有效数量去掉填充，再写回输出对象</em>
+self.model_runner_output.sampled_token_ids = sampled_token_ids</code></pre>
+    <p>拷贝流先等采样数据就绪。主流程在提交拷贝并记录事件后继续处理设备状态，CPU 读取数据时只需等待该事件。<a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/worker/gpu/model_runner.py#L2414-L2424">源码注释</a>解释了为什么要把事件记录放在设备后处理之前。</p>
+    <p>使用<a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/executor/multiproc_executor.py#L1138-L1189">多进程 Executor</a> 时，异步输出线程可以调用 <code>get_output()</code>。使用<a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/executor/uniproc_executor.py#L31-L52">单进程 Executor</a> 时，<code>AsyncOutputFuture.result()</code> 可以直接取结果。两条路径最后都由 EngineCore 在出队后消费对应批次的输出。</p>
+    <aside><strong>拷贝完成、结果可取、Scheduler 更新是三个时刻。</strong> 即使 Step 1 的 A 很早就回到了 CPU，EngineCore 仍会按队列顺序消费它。若结果还没准备好，取结果时仍可能等待。</aside>
+  </section>
+
+  <section id="stop">
+    <h2><i>04</i>如果 A 是 EOS，已经提交的 Step 2 怎么办？</h2>
+    <p>第二次更新发生在 <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/core/sched/scheduler.py#L2392-L2412">update_from_output()</a>。Scheduler 取出 Step 1 原计划中的输入数，扣减在途输入。再按请求 ID <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/core/sched/scheduler.py#L2466-L2505">找到所属的输出行</a>，把 A 交给 <a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/core/sched/scheduler.py#L3019-L3045">_update_request_with_output()</a>。</p>
+    <pre><code><em># 单个有效输出、普通非抢占请求的简化路径</em>
+request.num_in_flight_tokens -= num_tokens_scheduled
+request.num_output_placeholder_steps -= 1
+request.append_output_token_ids(A)
+stopped = check_stop(request, self.max_model_len)
+request.num_output_placeholders -= 1</code></pre>
+    <p><a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/core/sched/utils.py#L98-L119">check_stop()</a> 检查 EOS、指定的停止 token 和长度上限。此时 Step 2 已经提交，Step 3 还没调度。A 的取值决定了接下来会发生什么。</p>
+    <div class="scroll"><table>
+      <thead><tr><th>回收 A 后</th><th>普通 token，仍可继续</th><th>A 命中 EOS</th></tr></thead>
+      <tbody>
+        <tr><td>请求状态</td><td>RUNNING</td><td>FINISHED_STOPPED</td></tr>
+        <tr><td>Step 3</td><td>可安排这条请求，设备读 B</td><td>不再安排这条请求</td></tr>
+        <tr><td>Step 2 的结果</td><td>回收并写入 B</td><td>跳过迟到的输出</td></tr>
+      </tbody>
+    </table></div>
+    <p>对普通、不可续接的已结束请求，<a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/core/sched/scheduler.py#L2479-L2487">结果处理循环</a>检查到请求已移除或已结束就会跳过它。因此提前算出的 B 不会追加到输出。对于能事先推断的长度限制，<a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/vllm/v1/core/sched/scheduler.py#L3444-L3454">_needs_no_more_steps()</a> 还能避免多排一步。</p>
+    <a class="replay" href="#walk" id="try-eos">回到推演，查看 A 命中 EOS 时的队列 ↑</a>
+  </section>
+
+  <footer>
+    <h2>什么时候能说“Step 1 影响 Step 3”？</h2>
+    <p>在本例连续有任务、队列容量为 2 的前提下，<strong>提交 Step 2 → 处理 Step 1 的结果 → 调度 Step 3</strong>。这个先后顺序并不保证 CPU 更新时 NPU 恰好正在计算 B。增加异步深度、开启流水线并行、使用结构化输出或提前耗尽可调度任务，都可能改变回收时机。</p>
+    <p class="sub">源码版本　<a href="https://github.com/vllm-project/vllm/tree/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc">vLLM · 9f20ef655</a>　<a href="https://github.com/vllm-project/vllm-ascend/tree/cef19bad25ffa4d8fe096e832433e8caf3f686e9">vLLM-Ascend · cef19bad2</a>　 · 　<a href="https://github.com/vllm-project/vllm/blob/9f20ef655b9c638768cbbc2a63e5f4d321ae64fc/tests/v1/core/test_async_scheduler.py#L366-L385">队列行为测试</a></p>
+    <p class="sub">示例按上述版本的控制流推演。代码片段为节选或简化示意，可点击各节链接查看对应提交的完整实现。</p>
+    <tensor-discussion id="discussion"><a href="https://github.com/wangxiaoteng888/wangxiaoteng888.github.io/issues?q=label%3Asite-discussion">查看张量实验室的全部讨论 ↗</a></tensor-discussion>
+  </footer>
+</main>
+</body>
+</html>
